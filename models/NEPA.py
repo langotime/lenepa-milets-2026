@@ -340,7 +340,7 @@ def nepa_loss(
     z: [B, T, D] target embeddings (stop-grad applied by caller).
     z_hat: [B, T, D] predicted embeddings (already shifted if needed).
     token_mask: [B, T] boolean mask for valid tokens (True = valid).
-    loss_type: One of 'mse' or 'cos'.
+    loss_type: 'mse', 'cos' or 'spherical' (log after global cosine averaging).
     return_patch_loss: Whether to return per-patch loss for logging.
     batch_norm: Whether to batch-normalize `pred` and `target` before computing MSE.
     batch_norm_eps: Epsilon for batch normalization.
@@ -386,6 +386,22 @@ def nepa_loss(
     loss = _masked_mean(diff_sq, loss_mask)  # scalar
     if return_patch_loss:
       patch_loss = _masked_patch_loss(diff_sq, loss_mask)  # [T-1]
+
+  elif loss_type == 'spherical':
+    if batch_norm:
+      raise ValueError('batch_norm is only supported for loss_type="mse"')
+    if pred.size(1) == 0:
+      raise ValueError('Spherical prediction needs at least two tokens')
+    with torch.amp.autocast(device_type=pred.device.type, enabled=False):
+      cosine = F.cosine_similarity(pred.float(), target.float(), dim=-1, eps=1e-6)
+      if token_mask is not None:
+        loss_mask = token_mask[:, :-1] & token_mask[:, 1:]
+      coherence = (1.0 + _masked_mean(cosine, loss_mask)) * 0.5
+      loss = -coherence.clamp(1e-8, 1.).log()
+      if return_patch_loss:
+        # Diagnostic per-position scores do not average to the global objective.
+        patch_coherence = (1.0 + _masked_patch_loss(cosine, loss_mask)) * 0.5
+        patch_loss = -patch_coherence.clamp(1e-8, 1.).log()
 
   elif loss_type == 'cos':
     if batch_norm:
@@ -1587,6 +1603,8 @@ class NEPA(nn.Module):
             raise ValueError('External temporal loss requires dense, unpadded sequences')
           time_loss = self.temporal_loss(sigreg_in)
           losses['loss_temporal'] = time_loss
+          losses['prediction_norm'] = pred.detach().float().norm(dim=-1).mean()
+          losses['target_norm'] = target_next.detach().float().norm(dim=-1).mean()
         loss += self.config.nepa_sigreg_scale_time * time_loss
 
       # SIGReg_batch_time

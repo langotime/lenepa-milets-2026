@@ -111,7 +111,7 @@ class Config:
   # NEPA
   use_nepa: bool = False  # Enable NEPA (next-embedding prediction)
   nepa_stability: str | None = None  # "stopgrad", "sigreg", "wristband", or "rdmreg"
-  nepa_loss_type: str = 'cos'  # Prediction loss type ("mse" or "cos") for NEPA and JEPA.
+  nepa_loss_type: str = 'cos'  # NEPA also supports spherical next-token prediction.
   nepa_loss_scale: float = 1.0 # Scale of the NEPA loss
   nepa_sigreg_scale: float = 10.0 # Scale of the SIGReg loss
   nepa_sigreg_scale_time: float | None = None # Scale of the SIGReg over Time loss
@@ -529,7 +529,7 @@ class Config:
     if len(enabled_objectives) > 1:
       raise ValueError(f'Only one objective can be enabled, got {enabled_objectives}')
 
-    allowed_loss_types = ('mse', 'cos')
+    allowed_loss_types = ('mse', 'cos', 'spherical') if self.use_nepa else ('mse', 'cos')
     if not isinstance(self.nepa_loss_type, str):
       raise ValueError(
         'nepa_loss_type must be a str, '
