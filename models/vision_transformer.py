@@ -75,7 +75,9 @@ class VisionTransformer(nn.Module):
         if module.bias is not None:
           nn.init.zeros_(module.bias)
 
-  def forward(self, x, mask=None, *, is_causal: bool = False):
+  def forward(self, x, mask=None, *, is_causal: bool = False, rope_positions: torch.Tensor | None = None):
+    if rope_positions is not None and (mask is not None or not self.config.use_rope or self.pos_embed is not None):
+      raise ValueError("Explicit patch positions require already gathered input with RoPE only")
     if mask is not None and self.config.masking_strategy == 'zero':
       x = zero_masked_inputs(x, mask, self.config.patch_size)
     x = self.patch_embed(x)
@@ -99,7 +101,7 @@ class VisionTransformer(nn.Module):
     # RoPE prefix length: don't rotate CLS and register tokens
     rope_prefix_len = (1 + self.config.num_registers) if self.config.use_rope else 0
     for block in self.blocks:
-      x = block(x, is_causal=is_causal, rope_prefix_len=rope_prefix_len)
+      x = block(x, is_causal=is_causal, rope_prefix_len=rope_prefix_len, rope_positions=rope_positions)
     x = self.norm(x)
     # Drop registers but keep CLS at index 0
     if not self.keep_registers and self.config.num_registers > 0:
