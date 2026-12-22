@@ -6,16 +6,16 @@ from torch import nn
 from torch.nn import functional as F
 
 import configs
-from losses.rectified_lpjepa import (
+from models.legacy_losses.rectified_lpjepa import (
   diag_update_for_features as rdmreg_diag_update_for_features,
   determine_sigma_for_lp_dist,
   sample_unit_sphere_projections,
   swd_mean_over_views as rdmreg_swd_mean_over_views,
 )
-from losses.wristband_gaussian import C_WristbandGaussianLoss
+from models.legacy_losses.wristband_gaussian import C_WristbandGaussianLoss
 from models.modules import PatchEmbedding, Block
 from models.mantis_tokgen import MantisTokGen1D, MultiScaledScalarEncoder
-from losses.sigreg import SIGReg
+from models.legacy_losses.sigreg import SIGReg
 from models.projector_build import projector_build
 from models.utils import get_1d_pos_embed, get_learned_pos_embed
 from models.vit_layer_outputs import ViTLayerOutputs, _masked_batch_norm_features
@@ -1353,8 +1353,13 @@ class NEPAEncoder(nn.Module):
 
 
 class NEPA(nn.Module):
-  def __init__(self, config: configs.pretrain.Config, use_sdp_kernel=True):
+  def __init__(self, config: configs.pretrain.Config, use_sdp_kernel=True, *, temporal_loss: nn.Module | None = None):
     super().__init__()
+    self.temporal_loss = temporal_loss
+    if temporal_loss is not None and (
+        config.nepa_stability != 'sigreg' or not config.nepa_sigreg_scale_time
+        or config.sigreg_normalize or config.nepa_use_dynamic_chunking):
+      raise ValueError('External temporal loss requires the fixed-token, unnormalized SIGReg time slot')
     self.config = config
     self.encoder = NEPAEncoder(config, use_sdp_kernel=use_sdp_kernel)
 
@@ -1574,9 +1579,15 @@ class NEPA(nn.Module):
             sigreg_time_stats = _masked_embedding_distribution_stats(
               sigreg_in.detach(), sigreg_mask, prefix='nepa_diag_sigreg_time_in')
           diag_stats.update(sigreg_time_stats)
-        loss_sigreg_time = self.sigreg(sigreg_in, mask=sigreg_mask)  # scalar
-        losses['loss_sigreg_time'] = loss_sigreg_time
-        loss += self.config.nepa_sigreg_scale_time * loss_sigreg_time
+        if self.temporal_loss is None:
+          time_loss = self.sigreg(sigreg_in, mask=sigreg_mask)
+          losses['loss_sigreg_time'] = time_loss
+        else:
+          if sigreg_mask is not None:
+            raise ValueError('External temporal loss requires dense, unpadded sequences')
+          time_loss = self.temporal_loss(sigreg_in)
+          losses['loss_temporal'] = time_loss
+        loss += self.config.nepa_sigreg_scale_time * time_loss
 
       # SIGReg_batch_time
       if self.config.nepa_sigreg_scale_batch_time is not None and self.config.nepa_sigreg_scale_batch_time > 0:

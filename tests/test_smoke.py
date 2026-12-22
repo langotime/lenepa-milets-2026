@@ -14,7 +14,7 @@ def _compose(config_name: str, overrides: list[str]):
 
 def test_core_imports():
   import configs  # noqa: F401
-  from losses.sigreg import SIGReg  # noqa: F401
+  from models.legacy_losses.sigreg import SIGReg  # noqa: F401
   from models import JEPA, NEPA, VisionTransformer  # noqa: F401
 
 

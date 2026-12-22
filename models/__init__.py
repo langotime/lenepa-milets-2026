@@ -6,4 +6,4 @@ from models.JEPA import JEPA, LeJEPA
 from models.NEPA import NEPA
 from models.predictor import Predictor
 from models.vision_transformer import VisionTransformer
-from losses.sigreg import SIGReg
+from models.legacy_losses.sigreg import SIGReg

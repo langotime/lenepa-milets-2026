@@ -12,7 +12,7 @@ from models.projector_build import projector_build
 from models.predictor import Predictor
 from models.utils import apply_mask, loss_patch_inv_masked_local_global
 from models.vision_transformer import VisionTransformer
-from losses.sigreg import SIGReg
+from models.legacy_losses.sigreg import SIGReg
 
 
 class MaskGenerator:
@@ -294,8 +294,13 @@ class LeJEPA(nn.Module):
   """LeJEPA: No predictor, no EMA, no stop-gradient, uses SIGReg loss for regularization.
   """
 
-  def __init__(self, config: configs.pretrain.Config, use_sdp_kernel=True):
+  def __init__(self, config: configs.pretrain.Config, use_sdp_kernel=True, *, view_loss: nn.Module | None = None):
     super().__init__()
+    self.view_loss = view_loss
+    if view_loss is not None and any(v is not None for v in (
+        config.loss_scale_sigreg_time, config.loss_scale_sigreg_time_global,
+        config.loss_scale_inv_patch)):
+      raise ValueError('External view loss replaces the full objective. Disable patch-level losses.')
     self.config = config
     self.encoder = VisionTransformer(config, use_sdp_kernel=use_sdp_kernel)
 
@@ -379,6 +384,14 @@ class LeJEPA(nn.Module):
     # Reshape to [V, B, D/proj_dim] for loss computation
     z = z_proj.reshape(B, V, -1).transpose(0, 1)  # [V, B, D/proj_dim]
     z_global = z_proj_global.reshape(B, Vg, -1).transpose(0, 1)  # [Vg, B, D/proj_dim]
+    if self.view_loss is not None:
+      # The registry uses the FIRST Vg views as the global prediction target.
+      loss = self.view_loss(torch.cat([z_global, z], dim=0))
+      if return_representation:
+        with torch.no_grad():
+          return {'loss': loss}, self.encoder(x)[:, 0]
+      return {'loss': loss}
+
     z_all = torch.cat([z, z_global], dim=0)       # [V+Vg, B, D/proj_dim]
 
     # Invariance loss

@@ -36,7 +36,7 @@ dev = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["configs", "data", "losses", "models", "utils"]
+packages = ["configs", "data", "models", "utils"]
 include = ["pretrain.py"]
 
 [tool.pytest.ini_options]
