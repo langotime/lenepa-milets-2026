@@ -44,6 +44,7 @@ def scores(
     g: np.ndarray,
     proba: np.ndarray | None = None,
 ) -> dict:
+    assert y.shape == pred.shape
     if classification(task):
         s = {
             "accuracy": float(np.mean(pred == y)),
@@ -52,7 +53,6 @@ def scores(
         if task == "rare" and proba is not None:
             s["ap"] = float(average_precision_score(y, proba))
         return s
-    assert y.shape == pred.shape
     err = abs(y - pred).reshape(len(y), -1).mean(1)
     ids = np.unique(g, return_inverse=True)[1].ravel()
     return {
@@ -122,6 +122,8 @@ def readout(
             class_weight="balanced" if task == "rare" else None,
         ).fit(x, y)
         state.update(n_iter=model.n_iter_, classes=model.classes_)
+        if task == "rare":
+            np.testing.assert_array_equal(model.classes_, [0, 1])
         prob = model.predict_proba(q)[:, -1]
     else:
         model = Ridge(alpha=reg).fit(x, y)
@@ -141,6 +143,7 @@ def evaluate(tasks: Path, bank: Path | None, out: Path, *, final: bool = False) 
     if bank:
         assert source["tasks"] == digest(tasks / "tasks.json")
     overall = {
+        "replay_sha": digest(Path(__file__)),
         "source": source,
         "data": digest(tasks / "tasks.json"),
         "final": final,
@@ -163,7 +166,9 @@ def evaluate(tasks: Path, bank: Path | None, out: Path, *, final: bool = False) 
         keep = tasks / (use + ".keep.npy")
         assert digest(keep) == meta[use]["keep_sha"]
         assert all(len(v) == len(a["x"]) for v in features.values())
-        return a, features, np.load(keep)
+        mask = np.load(keep)
+        assert mask.dtype == bool and mask.shape == (len(a["x"]),)
+        return a, features, mask
 
     for task in sorted({k.split(".")[0] for k in meta}):
         if not final and (task == "history" or task.startswith("noise_")):
