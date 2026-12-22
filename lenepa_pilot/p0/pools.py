@@ -189,26 +189,33 @@ def cauker(
     x = np.concatenate(parts)
     assert x.shape == (len(candidate), 512)
     order = rng.permutation(len(x))
-    use = order[unique(x[order], seen, count, stats)]
+    # Probe rows reserve the last 64 samples. Never use future values for shape filtering.
+    screen = x if split == "train" else x[:, :448]
+    use = order[unique(screen[order], seen, count, stats)]
     if len(use) != count:
         raise ValueError("Insufficient CauKer rows")
     return x[use], candidate[use]
 
 
-def prepare(cache: Path, out: Path, pilot: Path) -> None:
+def generator_sha() -> str:
     import aiono
+
+    root = Path(aiono.__file__).parent
+    digest = hashlib.sha256()
+    for f in sorted(root.rglob("*.py")):
+        digest.update(str(f.relative_to(root)).encode())
+        digest.update(f.read_bytes())
+    return digest.hexdigest()
+
+
+def prepare(cache: Path, out: Path, pilot: Path) -> None:
     import pyarrow.parquet as pq
 
     cache.mkdir(parents=True, exist_ok=True)
     out.mkdir(parents=True, exist_ok=True)
     old = json.loads(pilot.read_text())
     assert set(old["files"]) == {"boom", "fit", "test", "aiono", "cauker"}
-    root = Path(aiono.__file__).parent
-    digest = hashlib.sha256()
-    for f in sorted(root.rglob("*.py")):
-        digest.update(str(f.relative_to(root)).encode())
-        digest.update(f.read_bytes())
-    assert digest.hexdigest() == old["aiono_sha256"]
+    assert generator_sha() == old["aiono_sha256"]
     assert old["boom"] == BOOM and old["cauker"] == CAUKER
     keys = sorted(k for k, v in old["groups"].items() if v["split"] == "boom")
     assert len(keys) == 288
@@ -231,7 +238,7 @@ def prepare(cache: Path, out: Path, pilot: Path) -> None:
         "seed": seed,
         "pilot": sha(pilot),
         "aiono": sha(RECIPE),
-        "generator": digest.hexdigest(),
+        "generator": generator_sha(),
         "queries": keys,
         "files": {},
         "arrows": {},
