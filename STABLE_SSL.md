@@ -132,3 +132,65 @@ the same four families and scores a separate half. Read each layer alongside
 initialization, raw samples and Fourier magnitudes. A local-only run measures
 transfer to synthetic signals. These are development diagnostics. No real-data
 generalization, best layer, or loss ranking is established by smoke tests.
+
+## Three training regimes on the same ten variants
+
+The matrix reads the existing YAML list from stable-ssl-losses. LeNEPA owns
+data, training and evaluation. Run from the repository root. Put the library
+checkout at revision `fdc516dc1e16a6d011aa9f397f676f6681dd5195` and an
+[Aionoscope checkout](https://github.com/langotime/aionoscope/tree/9d879a4863207f540894deb2c4ab5bd715f885ed)
+on `PYTHONPATH`. Use the dependencies above plus PyArrow, SciPy, pandas,
+scikit-learn, psutil, tqdm and hydra-core. Generation uses the same backend
+as the paper on a 512-point grid with two active components.
+
+```bash
+export PYTHONPATH="$SSL_ROOT:$AIONO_ROOT"
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+python -m lenepa_pilot.prepare --cache "$CACHE" --out "$POOLS"
+python -m lenepa_pilot.matrix --mode smoke --pools "$POOLS" \
+  --preset "$SSL_ROOT/benchmarks/configs/presets.yaml" --output "$RUN"
+python -m lenepa_pilot.matrix --mode timing --pools "$POOLS" \
+  --preset "$SSL_ROOT/benchmarks/configs/presets.yaml" --output "$RUN"
+```
+
+Preparation downloads the pinned [CauKer2M](https://huggingface.co/datasets/paris-noah/CauKer2M)
+parquet (about 5.7 GB) and a seeded subset of [BOOM](https://huggingface.co/datasets/Datadog/BOOM).
+Give each writer a fresh output directory. Keep generated pools and checkpoints
+outside git. The manifest records hashes, row counts, query membership and
+filter counts. Sampling is uniform over retained windows within a source,
+without replacement within a batch. Rows may repeat between steps.
+
+| Training source | CauKer2M | Aionoscope | BOOM |
+| --- | ---: | ---: | ---: |
+| Synthetic | 128 | 128 | 0 |
+| Real | 0 | 0 | 256 |
+| Mixed | 64 | 64 | 128 |
+
+The default preparation retains 65,536 windows per synthetic source. It shuffles
+CauKer row groups, then reads sequentially. For BOOM it selects 384 queries and
+reserves 48 each for probe fitting and testing before extracting any windows.
+All channels of one query stay together. Sample at most 128 channels per query
+and 128 candidate windows per channel. Training stride is 128. Retain up to 512
+windows per training query and 32 non-overlapping examples per probe query.
+Frequencies vary. Drop short, nonfinite and near-constant contexts and remove
+exact series and normalized context repeats across splits. Some queries can
+contribute zero windows. Related metrics can still occur across queries.
+These checkpoints are unsuitable for independent evaluation on official BOOM.
+
+The encoder sees 8-point tokens standardized with statistics up to the end of
+that token. The real diagnostic uses 512 observed points and predicts the mean
+of the next 64 in observed-context units, transformed as
+`sign(y) * log1p(abs(y))`. Fit a fixed ridge regression (alpha 10) on each
+frozen layer after mean pooling, with feature scaling fitted on the probe fit
+split. Report mean absolute error averaged equally across test queries.
+Compare with initialization, raw, Fourier, persistence and context mean.
+The synthetic classifier remains a separate diagnostic on fresh processes.
+
+Timing measures 30 warmup and 150 synchronized training steps in five blocks.
+Include the cost of the first 30 steps, setup and probes once per cell, then
+extrapolate remaining updates and one checkpoint every 500 steps. Timing
+discards probe scores. After budgeting, run the same command with
+`--mode train --steps N --seconds S` for a fresh, common step count.
+The limit S is cumulative training time per cell. Increase it to resume an
+interrupted cell at the limit. Repeat the same command and output path to skip
+completed cells and resume checkpoints. A single seed is exploratory.

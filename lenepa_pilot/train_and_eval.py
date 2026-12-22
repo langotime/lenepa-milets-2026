@@ -18,7 +18,9 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from torch import nn
 
-from lenepa_pilot.data import TrainingWindows, synthetic
+from lenepa_pilot.data import RATIOS, CorpusWindows, TrainingWindows, synthetic
+from lenepa_pilot.prepare import prefix_scale
+from lenepa_pilot.real_probe import boom_probe
 
 
 def centered_geometry(features: np.ndarray) -> dict[str, float]:
@@ -39,7 +41,7 @@ def centered_geometry(features: np.ndarray) -> dict[str, float]:
 
 @torch.no_grad()
 def diagnostics(
-    model: nn.Module, recipe: str, device: str, smoke: bool
+    model: nn.Module, recipe: str, device: str, smoke: bool, causal_scale: bool = False
 ) -> dict[str, Any]:
     """Same independent probe fit/test processes across checkpoints, seeds and data sources."""
     model.eval()
@@ -54,7 +56,8 @@ def diagnostics(
 
     features: dict[int, list[torch.Tensor]] = {}
     temporal = []
-    for batch in torch.from_numpy(x[:, None]).split(64):
+    encoded = prefix_scale(x.astype(np.float64)) if causal_scale else x
+    for batch in torch.from_numpy(encoded[:, None]).split(64):
         batch = batch.to(device)
         layers, _ = (
             model.encoder(batch)
@@ -92,12 +95,15 @@ def run_timeseries_benchmark(
     seconds: float = 3000,
     save_checkpoint_dir: Path | None = None,
     resume: bool = False,
+    profile: bool = False,
 ) -> dict[str, Any]:
     """Run one arm. The timer covers training, excluding setup and diagnostics."""
     from models.stable_ssl import build_model
 
     if steps < 1 or seconds <= 0 or not np.isfinite(seconds) or not 0 <= seed < 2**32:
         raise ValueError("Invalid steps, seconds or seed")
+    if profile and (resume or save_checkpoint_dir is None or steps != 180 or smoke):
+        raise ValueError("Timing requires 180 fresh steps and a checkpoint directory")
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -110,7 +116,21 @@ def run_timeseries_benchmark(
         if smoke
         else {"length": 512, "dim": 256, "depth": 8, "num_slices": 256}
     )
-    data = TrainingWindows(source, windows, size["length"], batch_size, seed)
+    loader = CorpusWindows if source in RATIOS else TrainingWindows
+    data = loader(source, windows, size["length"], batch_size, seed)
+
+    def evaluate() -> dict:
+        metrics = diagnostics(
+            model,
+            recipe,
+            device,
+            smoke,
+            causal_scale=isinstance(data, CorpusWindows) and not smoke,
+        )
+        if isinstance(data, CorpusWindows) and not smoke:
+            metrics["boom"] = boom_probe(model, recipe, device, data)
+        return metrics
+
     spec = dict(
         recipe=recipe,
         loss_name=loss_name,
@@ -130,6 +150,19 @@ def run_timeseries_benchmark(
     )
     model = build_model(**spec).to(device)
     cfg = model.config
+    if isinstance(data, CorpusWindows):
+        config["profile"] = profile
+        config["per_batch"] = data.counts
+        config["available"] = {k: len(data.pools[k]) for k in data.counts}
+        config["encoder_sha256"] = hashlib.sha256(
+            b"".join(
+                t.detach().cpu().contiguous().numpy().tobytes()
+                for t in model.encoder.parameters()
+            )
+        ).hexdigest()
+        config["batch0_sha256"] = hashlib.sha256(
+            data.batch_at(0).numpy().tobytes()
+        ).hexdigest()
     config["model_config"] = asdict(cfg)
     criterion = model.temporal_loss.criterion if recipe == "lenepa" else model.view_loss
     config["loss_settings"] = {
@@ -170,7 +203,7 @@ def run_timeseries_benchmark(
         weight_decay=cfg.weight_decay,
     )
     path = save_checkpoint_dir / "training.pt" if save_checkpoint_dir else None
-    before = diagnostics(model, recipe, device, smoke)
+    before = evaluate()
     completed, elapsed, loss_value = 0, 0.0, None
     terms = {}
     history = []
@@ -190,9 +223,13 @@ def run_timeseries_benchmark(
     elif path and path.exists():
         raise FileExistsError(f"Use --resume or a new directory: {path}")
 
+    writes = []
+    step_times = []
+
     def save() -> None:
         if path is None:
             return
+        save_start = time.monotonic()
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
         torch.save(
@@ -211,10 +248,12 @@ def run_timeseries_benchmark(
             tmp,
         )
         os.replace(tmp, path)
+        writes.append(time.monotonic() - save_start)
 
     model.train()
     start, prior = time.monotonic(), elapsed
     while completed < steps and elapsed < seconds:
+        tick = time.monotonic()
         # Native block masks use NumPy's legacy RNG, independent of the loss sketch.
         np.random.seed([seed, completed, 3])
         batch = data.batch_at(completed).to(device)
@@ -225,9 +264,9 @@ def run_timeseries_benchmark(
         if not torch.isfinite(loss):
             raise FloatingPointError(f"Nonfinite loss at step {completed}")
         loss.backward()
-        nn.utils.clip_grad_norm_(
-            model.parameters(), cfg.gradient_clip, error_if_nonfinite=True
-        )
+        grad_norm = nn.utils.clip_grad_norm_(model.parameters(), cfg.gradient_clip)
+        if not torch.isfinite(grad_norm):
+            raise FloatingPointError(f"Nonfinite gradient at step {completed}")
         optimizer.step()
         if device == "cuda":
             torch.cuda.synchronize()
@@ -245,12 +284,17 @@ def run_timeseries_benchmark(
             if (completed - 1) % cfg.checkpoint_interval == 0:
                 history.append({"updates_before_batch": completed - 1, **terms})
         del outputs, loss
+        if profile:
+            step_times.append(time.monotonic() - tick)
         elapsed = prior + time.monotonic() - start
         if completed % cfg.checkpoint_interval == 0:
             save()
             elapsed = prior + time.monotonic() - start
-    save()
+    if completed % cfg.checkpoint_interval:
+        save()
     return {
+        "step_seconds": step_times,
+        "checkpoint_seconds": writes,
         "config": config,
         "completed_steps": completed,
         "truncated": completed < steps,
@@ -260,5 +304,5 @@ def run_timeseries_benchmark(
         "last_terms": terms,
         "term_history": history,
         "baseline_step0": before,
-        "synthetic_probe": diagnostics(model, recipe, device, smoke),
+        "synthetic_probe": evaluate(),
     }

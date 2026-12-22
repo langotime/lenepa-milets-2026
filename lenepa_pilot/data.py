@@ -87,3 +87,61 @@ class TrainingWindows:
             raise ValueError("Training windows must be finite in float32")
         rng.shuffle(x)
         return torch.from_numpy(x[:, None])
+
+
+RATIOS = {
+    "cauker-aiono": (2, 2, 0),
+    "boom": (0, 0, 4),
+    "combined": (1, 1, 2),
+}
+
+
+class CorpusWindows:
+    """Paired stratified draws from a prepared pool. One RNG per source and step."""
+
+    def __init__(self, source: str, path: Path, length: int, batch: int, seed: int):
+        import json
+
+        from lenepa_pilot.prepare import sha
+
+        if path is None or batch % 4:
+            raise ValueError("Supply a pool directory and a batch divisible by four")
+        self.seed, self.batch, self.length = seed, batch, length
+        manifest = path / "manifest.json"
+        self.sha256 = sha(manifest)
+        files = json.loads(manifest.read_text())["files"]
+        self.pools = {}
+        self.counts = {}
+        for name, units in zip(
+            ("cauker", "aiono", "boom"), RATIOS[source], strict=True
+        ):
+            if units:
+                self.counts[name] = batch * units // 4
+        for name in [*self.counts, "fit", "test"]:
+            f = path / (name + ".npy")
+            if sha(f) != files[name]["sha256"]:
+                raise ValueError(f"Checksum mismatch for {name}")
+            x = np.load(f, allow_pickle=False)
+            width = 514 if name in ("fit", "test") else 512
+            if (
+                x.shape != (files[name]["rows"], width)
+                or x.dtype != np.float32
+                or len(x) < self.counts.get(name, 1)
+                or not np.isfinite(x).all()
+            ):
+                raise ValueError(f"Invalid {name} pool")
+            self.pools[name] = x
+        if np.intersect1d(self.pools["fit"][:, -1], self.pools["test"][:, -1]).size:
+            raise ValueError("BOOM query split overlap")
+
+    def batch_at(self, step: int) -> torch.Tensor:
+        parts = []
+        for name, n in self.counts.items():
+            pool = self.pools[name]
+            rng = np.random.default_rng(
+                [self.seed, step, ("cauker", "aiono", "boom").index(name)]
+            )
+            parts.append(pool[rng.choice(len(pool), n, replace=False), : self.length])
+        x = np.concatenate(parts)
+        np.random.default_rng([self.seed, step, 4]).shuffle(x)
+        return torch.from_numpy(x[:, None])
