@@ -5,7 +5,6 @@ from collections import Counter
 
 import numpy as np
 import pytest
-
 from lenepa_pilot import prepare as prep
 
 
@@ -72,3 +71,20 @@ def test_no_future_in_training_scale():
     assert np.isfinite(y).all()
     assert np.array_equal(prep.prefix_scale(x)[:, :80], y[:, :80])
     assert not y[0, :80].any()
+
+
+def test_p0_screening():
+    pytest.importorskip("losses")
+    from lenepa_pilot.p0.pools import unique
+
+    x = np.arange(512.0)
+    y = np.stack([x, x, x * 0 + 12345678.9, x * np.nan])
+    stats = {}
+    assert unique(y, set(), 10, stats).tolist() == [0]
+    assert stats["invalid"] == stats["compared"] == 2
+    assert stats["within_batch"] == 1
+    # Pilot future-mean probes used precisely this observed-only z transform.
+    prior, _ = prep.normalized(np.c_[y[:1], np.ones((1, 64))], Counter(), set())
+    import hashlib
+
+    assert not len(unique(y[:1], {hashlib.sha256(prior[0].tobytes()).digest()}, 10))
