@@ -1,5 +1,7 @@
 # Using stable-ssl-losses with LeJEPA and LeNEPA
 
+> [Tested] See the [native LeJEPA study](lenepa_pilot/p0/README.md) for all ten complete registry objectives and the new data quotas. The original pilot commands below retain their historical settings.
+
 [Adapted] [Extrapolated] This optional example uses the existing model classes
 and the [stable-ssl-losses](https://github.com/langotime/stable-ssl-losses)
 registry. The paper reproduction commands keep their original losses.

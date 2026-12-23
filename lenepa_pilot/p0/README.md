@@ -82,3 +82,37 @@ Use `--final` only with the full evaluation bank. Fixed L8 mean is primary.
 The preliminary 2500-step exposure control stores L8 only. Other readouts
 and development selection are secondary. The final test subset sensitivities
 retain the original fitted probes. Report query and dataset averages separately.
+
+### Reading complete banks
+
+Run `python -m lenepa_pilot.p0.bank --root matrix --controls controls --tasks
+tasks --out results --name ARM_ID` for each completed arm. Use `classic`,
+`random-42` and `random-43` for controls. Follow the
+[full replay commands](https://github.com/langotime/stable-ssl-losses/blob/feat/time-series-jepa/benchmarks/timeseries/P0.md#cpu-replay-of-the-full-study)
+for the training audit and paired statistics. Use the task arrays and model
+files associated with the bank. Keep assertions enabled and use separate
+output paths when changing a replay. A step-2,500 bank is an exposure control
+only when the same arm also finished all 5,000 steps.
+
+The primary predictor standardizes each feature on the fitting rows and uses
+logistic regression with C=1 for classes (balanced class weights for the
+rare-event task), or ridge with penalty 10 for numbers. The development-only
+alternative searches the fixed penalty and its 0.1× and 10× variants across
+the saved feature types. Those include pre-final-normalization levels 0–7,
+post-normalization level 8, concatenated levels 5–8, last patch, mean of the
+last eight, maximum absolute deviation from the patch mean per coordinate,
+and projector output. The alternative can select the projector. Report this
+as a feature and penalty choice, not an encoder layer sweep alone.
+
+The five-neighbor vote uses cosine similarity with raw, feature-standardized
+or whitened features. Whitening uses half the covariance of paired masked-view
+differences on fitting data with diagonal loading of 10% of mean variance
+plus 1e-10. The auxiliary nonlinear check fits a radial basis kernel ridge
+model for frequency, event time and slope. Each prediction file stores row
+and group identifiers, ground truth and outputs. Each fit file retains
+standardization and fitted model parameters for use with the source bank.
+The score file records development choices and feature fingerprints.
+
+The [P0 results](https://github.com/langotime/stable-ssl-losses/blob/feat/time-series-jepa/benchmarks/timeseries/results/summary.md)
+cover the ten native LeJEPA recipes. Use the linked seed-specific scores and
+paired intervals for interpretation.
