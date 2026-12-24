@@ -1,6 +1,6 @@
 """SIGReg stability loss.
 
-This file lives in `losses/` so both SIGReg and RDMReg are co-located.
+This file lives in `models/legacy_losses/` so both SIGReg and RDMReg are co-located.
 """
 
 from __future__ import annotations

@@ -12,7 +12,7 @@ from models.projector_build import projector_build
 from models.predictor import Predictor
 from models.utils import apply_mask, loss_patch_inv_masked_local_global
 from models.vision_transformer import VisionTransformer
-from losses.sigreg import SIGReg
+from models.legacy_losses.sigreg import SIGReg
 
 
 class MaskGenerator:
@@ -294,8 +294,13 @@ class LeJEPA(nn.Module):
   """LeJEPA: No predictor, no EMA, no stop-gradient, uses SIGReg loss for regularization.
   """
 
-  def __init__(self, config: configs.pretrain.Config, use_sdp_kernel=True):
+  def __init__(self, config: configs.pretrain.Config, use_sdp_kernel=True, *, view_loss: nn.Module | None = None):
     super().__init__()
+    self.view_loss = view_loss
+    if view_loss is not None and any(v is not None for v in (
+        config.loss_scale_sigreg_time, config.loss_scale_sigreg_time_global,
+        config.loss_scale_inv_patch)):
+      raise ValueError('External view loss replaces the full objective. Disable patch-level losses.')
     self.config = config
     self.encoder = VisionTransformer(config, use_sdp_kernel=use_sdp_kernel)
 
@@ -349,7 +354,37 @@ class LeJEPA(nn.Module):
     
     return z_proj, z_proj_patches
     
-  def forward(self, x, return_representation=False):
+  @staticmethod
+  def normalize_visible(x: torch.Tensor, positions: torch.Tensor | None = None) -> torch.Tensor:
+    """Normalize one channel per view. Gather before even computing the reference level."""
+    if positions is not None:
+      patches = x.reshape(len(x), -1, 8)
+      x = patches.gather(1, positions.unsqueeze(-1).expand(-1, -1, 8)).reshape(len(x), 1, -1)
+    x = x.double()
+    x = x - x[..., :1]
+    var, mean = torch.var_mean(x, dim=-1, correction=0, keepdim=True)
+    return ((x - mean) / var.sqrt().clamp_min(1e-12)).float()
+
+  def visible_views(self, x: torch.Tensor, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Raw [B,1,512] and original indices [2,B,K]. Return backbone and projector [3,B,D]."""
+    if self.config.patch_size != 8 or positions.shape[:2] != (2, len(x)) or x.shape[1:] != (1,512):
+      raise ValueError("Expected the single-channel 512/8 protocol and two local views")
+    local = positions.flatten(0, 1)
+    raw = x.repeat(2, 1, 1)
+    part = self.encoder(self.normalize_visible(raw, local), rope_positions=local)
+    full = self.encoder(self.normalize_visible(x))
+    h = torch.cat([full[:, 1:].float().mean(1), part[:, 1:].float().mean(1)])
+    return h.view(3, len(x), -1), self.proj(h).view(3, len(x), -1)
+
+  def forward(self, x, return_representation=False, *, positions=None, return_metrics=False):
+    if positions is not None:
+      if self.view_loss is None or not self.config.use_mean_pooling:
+        raise ValueError("Clean views require mean pooling and an external objective")
+      h, views = self.visible_views(x, positions)
+      value = self.view_loss(views, return_metrics=return_metrics)
+      loss, metrics = value if return_metrics else (value, {})
+      result = {"loss": loss, "metrics": metrics}
+      return (result, h[0]) if return_representation else result
     V = self.config.num_views
     Vg = self.config.num_views_global
     device = x.device
@@ -379,6 +414,14 @@ class LeJEPA(nn.Module):
     # Reshape to [V, B, D/proj_dim] for loss computation
     z = z_proj.reshape(B, V, -1).transpose(0, 1)  # [V, B, D/proj_dim]
     z_global = z_proj_global.reshape(B, Vg, -1).transpose(0, 1)  # [Vg, B, D/proj_dim]
+    if self.view_loss is not None:
+      # The registry uses the FIRST Vg views as the global prediction target.
+      loss = self.view_loss(torch.cat([z_global, z], dim=0))
+      if return_representation:
+        with torch.no_grad():
+          return {'loss': loss}, self.encoder(x)[:, 0]
+      return {'loss': loss}
+
     z_all = torch.cat([z, z_global], dim=0)       # [V+Vg, B, D/proj_dim]
 
     # Invariance loss

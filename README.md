@@ -1,5 +1,7 @@
 # LeNEPA MiLeTS 2026 Reproduction
 
+See the [optional stable-ssl-losses example](STABLE_SSL.md) to change the multi-view loss or temporal regularizer with the original encoders.
+
 This repository is a clean extraction of the code, experiment manifests, result tables, and paper assets used for the LeNEPA MiLeTS/KDD 2026 submission.
 
 ## Paper
