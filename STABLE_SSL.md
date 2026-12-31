@@ -31,14 +31,46 @@ loss.backward()
 optimizer.step()
 ```
 
-* **LeJEPA** accepts a complete `view_loss`. The adapter sends the global
-  embedding first, followed by two masked views, and sets `n_global=1`.
-  Try `sigreg`, `visreg`, `spherical_log_sigreg` or `spherical_log_swd`.
-* **LeNEPA** accepts a `temporal_loss` in its existing time slot. The model
-  still predicts the next patch with gradients through both sides. The original
-  `sigreg` and `visreg` variants expose the spread-only setting used here. The adapter
-  sets `lamb=1`, shares random directions, averages over layers and series,
-  and cancels the registry's sample count factor for SIGReg alone.
+* **LeJEPA** accepts any registered multi-view `view_loss` from `stable-ssl-losses`
+  (core objectives `sigreg`, `visreg`, `mmse_lw`, `shared_gaussianization`,
+  `spherical_log_sigreg`, `spherical_log_swd`, and any newer registered objectives such
+  as projector-free / `d1`-free losses when installed from the corresponding `stable-ssl-losses`
+  revision; note the pinned MiLeTS pilot revision `53806646...` above predates the
+  projector-free branch and `center_views=True`).
+  Clean multi-channel views are gathered via `model.visible_views(...)` with explicit
+  original `rope_positions` (zero RoPE timestamp compression and zero hidden-patch
+  leakage for `projector="identity"` and `"ln_mlp"`; training-mode `"bn_mlp"` shares
+  batch statistics across `[V*B, D]`). Note: `LeJEPA._get_view_embeddings` now also
+  preserves original RoPE timestamps on `remove` masking; use tag `milets-2026-paper`
+  to reproduce historical pre-fix runs.
+* **LeNEPA** accepts a spread-only `temporal_loss` (`sigreg`, `visreg`,
+  `spherical_log_sigreg`, `spherical_log_swd`) in its existing time slot. The model
+  still predicts the next patch causally with gradients through both sides (`projector="bn_mlp"`
+  is rejected for causal `LeNEPA` to prevent cross-time leakage).
+
+### First-class 12-lead ECG (`PTB-XL`) usage
+
+`build_ecg_model` and `data.ptbxl` work without `hydra`, `omegaconf`, `wandb`, or `wfdb`:
+
+```python
+import numpy as np
+import torch
+from models.JEPA import sample_contiguous_positions
+from models.stable_ssl import build_ecg_model
+
+model = build_ecg_model("lejepa", "mmse_lw", projector="identity")
+x = torch.randn(16, 12, 1248)  # 125 Hz, 9.984 s = 78 patches of 16
+rng = np.random.default_rng(42)
+pos = sample_contiguous_positions(16, 4, 78, 32, 48, rng=rng)
+out = model(x, positions=pos, norm_mode="none")  # train_fold_scale primary
+out["loss"].backward()
+```
+
+Use `data.ptbxl` for pure-NumPy WFDB-16 reading, strictly causal 4× anti-aliasing
+decimation (`decimate_ecg_causal`), patient-disjoint 1-record-per-patient manifests
+(`Folds 1–8` train / `Fold 9` val / locked `Fold 10` test), 3-state `scp_codes` labels
+(preserving `v == 0` ungraded rhythm positives), train-fold per-lead scaling, and
+`FFT` / `voltage-only` controls.
 
 The example uses dense fixed patches and a projector with hidden LayerNorm and
 an unnormalized linear output. Keep whole-window statistics out of causal

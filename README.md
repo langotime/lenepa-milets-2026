@@ -1,6 +1,8 @@
-# LeNEPA MiLeTS 2026 Reproduction
+# LeNEPA MiLeTS 2026 Reproduction & Multi-Channel SSL Core
 
-See the [optional stable-ssl-losses example](STABLE_SSL.md) to change the multi-view loss or temporal regularizer with the original encoders.
+See the [stable-ssl-losses integration guide](STABLE_SSL.md) to train 1D time-series and 12-lead ECG (`PTB-XL`) models with any multi-view loss or temporal regularizer from `stable-ssl-losses`.
+
+> **Paper reproduction pin:** To reproduce the exact KDD MiLeTS 2026 poster tables (`paper/` and `results/tables/`) bit-for-bit, check out the immutable release tag **`milets-2026-paper`** (`git checkout milets-2026-paper`). Active `main` keeps paper scripts compatible while adding first-class multi-channel ECG (`data/ptbxl.py`) and `stable-ssl-losses` (`models/JEPA.py`, `models/stable_ssl.py`) support.
 
 This repository is a clean extraction of the code, experiment manifests, result tables, and paper assets used for the LeNEPA MiLeTS/KDD 2026 submission.
 
