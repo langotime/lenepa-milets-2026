@@ -8,11 +8,11 @@ from torch import nn
 from torch.nn import functional as F
 
 import configs
-from models.projector_build import projector_build
+from models.legacy_losses.sigreg import SIGReg
 from models.predictor import Predictor
+from models.projector_build import projector_build
 from models.utils import apply_mask, loss_patch_inv_masked_local_global
 from models.vision_transformer import VisionTransformer
-from models.legacy_losses.sigreg import SIGReg
 
 
 class MaskGenerator:
@@ -32,8 +32,8 @@ class MaskGenerator:
         mask_enc, mask_pred = [], []
         for _ in range(total):
             mask = self._sample_mask(num_keep)
-            mask_enc.append(mask.nonzero().squeeze())
-            mask_pred.append((1 - mask).nonzero().squeeze())
+            mask_enc.append(mask.nonzero(as_tuple=False).reshape(-1))
+            mask_pred.append((1 - mask).nonzero(as_tuple=False).reshape(-1))
         mask_enc = torch.stack(mask_enc).to(device)
         mask_pred = torch.stack(mask_pred).to(device)
         return mask_enc, mask_pred
@@ -78,6 +78,67 @@ class MaskGenerator:
         return mask
 
 
+def sample_contiguous_positions(
+    batch_size: int,
+    num_views: int,
+    num_patches: int,
+    min_keep_patches: int,
+    max_keep_patches: int,
+    *,
+    rng: np.random.Generator,
+    device: torch.device | str | None = None,
+) -> torch.Tensor:
+  """Deterministically sample contiguous patch spans `[V, B, K]` for multi-view SSL.
+
+  Each view keeps a contiguous span of `K` patches (preserving beat/RR timing without
+  shredding signals into isolated single-patch fragments). Keep `max_keep_patches < num_patches`
+  when using unaugmented identical-view-sensitive losses such as `mmse_lw` so views differ;
+  for full-window global views paired with cropped local views use `sample_multiscale_positions`.
+  """
+  if batch_size < 1 or num_views < 1 or num_patches < 1:
+    raise ValueError(
+      f'Expected positive batch_size, num_views, num_patches; got '
+      f'({batch_size}, {num_views}, {num_patches})')
+  if not (1 <= min_keep_patches <= max_keep_patches <= num_patches):
+    raise ValueError(
+      f'Invalid keep bounds [{min_keep_patches}, {max_keep_patches}] for num_patches={num_patches}')
+
+  k = int(rng.integers(min_keep_patches, max_keep_patches + 1))
+  max_start = num_patches - k
+  if max_start == 0:
+    starts = np.zeros((num_views, batch_size, 1), dtype=np.int64)
+  else:
+    starts = rng.integers(0, max_start + 1, size=(num_views, batch_size, 1), dtype=np.int64)
+  offsets = np.arange(k, dtype=np.int64).reshape(1, 1, k)
+  pos = torch.from_numpy(starts + offsets)
+  return pos.to(device) if device is not None else pos
+
+
+def sample_multiscale_positions(
+    batch_size: int,
+    num_patches: int,
+    *,
+    n_global: int = 2,
+    n_local: int = 4,
+    global_keep_range: tuple[float, float] = (0.5, 1.0),
+    local_keep_range: tuple[float, float] = (0.3, 0.45),
+    rng: np.random.Generator,
+    device: torch.device | str | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+  """Deterministically sample `(global_positions [Vg, B, Kg], local_positions [Vl, B, Kl])`."""
+  if n_global < 1 or n_local < 1:
+    raise ValueError(f'Expected n_global >= 1 and n_local >= 1, got ({n_global}, {n_local})')
+  g_min = max(1, math.floor(global_keep_range[0] * num_patches))
+  g_max = min(num_patches, math.ceil(global_keep_range[1] * num_patches))
+  l_min = max(1, math.floor(local_keep_range[0] * num_patches))
+  l_max = min(num_patches, math.ceil(local_keep_range[1] * num_patches))
+  g_pos = sample_contiguous_positions(
+    batch_size, n_global, num_patches, g_min, g_max, rng=rng, device=device)
+  l_pos = sample_contiguous_positions(
+    batch_size, n_local, num_patches, l_min, l_max, rng=rng, device=device)
+  return g_pos, l_pos
+
+
 class RandomResizedCrop1D(nn.Module):
     """Randomly crop and resize a 1D signal to a fixed length."""
 
@@ -103,7 +164,7 @@ class RandomResizedCrop1D(nn.Module):
         if self.scale_min == 1.0 and self.scale_max == 1.0:
             return x
         scale = torch.empty((), device=x.device).uniform_(self.scale_min, self.scale_max)
-        crop_len = int(round(float(scale.item()) * length))
+        crop_len = round(float(scale.item()) * length)
         crop_len = max(1, min(crop_len, length))
         if crop_len == length:
             return x
@@ -329,8 +390,18 @@ class LeJEPA(nn.Module):
     # Expand x for V views: (B, C, L) → (B*V, C, L)
     vs = x.unsqueeze(1).expand(-1, V, -1, -1).reshape(B * V, *x.shape[1:])
 
-    # Encode masked views (CLS + M kept patches)
-    z_enc = self.encoder(vs, mask_encoder)  # [B*V, 1+M, D]
+    # Encode masked views (CLS + M kept patches), preserving original RoPE timestamps
+    # when removing patches under RoPE-only encoding.
+    if (
+      mask_encoder is not None
+      and self.config.masking_strategy == 'remove'
+      and self.config.use_rope
+      and self.encoder.pos_embed is None
+    ):
+      vs_gathered = self.gather_visible(vs, mask_encoder, patch_size=self.config.patch_size)
+      z_enc = self.encoder(vs_gathered, rope_positions=mask_encoder)  # [B*V, 1+M, D]
+    else:
+      z_enc = self.encoder(vs, mask_encoder)  # [B*V, 1+M, D]
     z_cls = z_enc[:, 0]  # [B*V, D]
     M = z_enc.size(1) - 1
 
@@ -353,38 +424,242 @@ class LeJEPA(nn.Module):
       )  # [B*V, M, proj_dim/proj_out_dim] or None
     
     return z_proj, z_proj_patches
-    
+
   @staticmethod
-  def normalize_visible(x: torch.Tensor, positions: torch.Tensor | None = None) -> torch.Tensor:
-    """Normalize one channel per view. Gather before even computing the reference level."""
-    if positions is not None:
-      patches = x.reshape(len(x), -1, 8)
-      x = patches.gather(1, positions.unsqueeze(-1).expand(-1, -1, 8)).reshape(len(x), 1, -1)
-    x = x.double()
-    x = x - x[..., :1]
-    var, mean = torch.var_mean(x, dim=-1, correction=0, keepdim=True)
-    return ((x - mean) / var.sqrt().clamp_min(1e-12)).float()
+  def gather_visible(x: torch.Tensor, positions: torch.Tensor, *, patch_size: int) -> torch.Tensor:
+    """Gather visible waveform patches `[B, C, K * patch_size]` without leaking hidden patches."""
+    if x.ndim != 3:
+      raise ValueError(f'Expected 3D waveform [B, C, L], got shape {tuple(x.shape)}')
+    B, C, L = x.shape
+    if patch_size < 1 or L % patch_size != 0:
+      raise ValueError(f'Signal length {L} must be divisible by patch_size={patch_size}')
+    if positions.ndim != 2 or positions.size(0) != B:
+      raise ValueError(
+        f'Expected positions [B, K] matching B={B}, got shape {tuple(positions.shape)}')
+    if positions.dtype not in (torch.int32, torch.int64):
+      raise ValueError(f'positions must be int32/int64, got {positions.dtype}')
+    num_patches = L // patch_size
+    pos = positions.to(dtype=torch.long)
+    if (pos < 0).any() or (pos >= num_patches).any():
+      raise ValueError(f'positions must lie in [0, {num_patches - 1}]')
+    patches = x.reshape(B, C, num_patches, patch_size)
+    idx = pos.unsqueeze(1).unsqueeze(-1).expand(B, C, -1, patch_size)
+    return patches.gather(2, idx).reshape(B, C, -1)
 
-  def visible_views(self, x: torch.Tensor, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Raw [B,1,512] and original indices [2,B,K]. Return backbone and projector [3,B,D]."""
-    if self.config.patch_size != 8 or positions.shape[:2] != (2, len(x)) or x.shape[1:] != (1,512):
-      raise ValueError("Expected the single-channel 512/8 protocol and two local views")
-    local = positions.flatten(0, 1)
-    raw = x.repeat(2, 1, 1)
-    part = self.encoder(self.normalize_visible(raw, local), rope_positions=local)
-    full = self.encoder(self.normalize_visible(x))
-    h = torch.cat([full[:, 1:].float().mean(1), part[:, 1:].float().mean(1)])
-    return h.view(3, len(x), -1), self.proj(h).view(3, len(x), -1)
+  @staticmethod
+  def normalize_visible(
+      x: torch.Tensor,
+      positions: torch.Tensor | None = None,
+      *,
+      patch_size: int = 8,
+      norm_mode: str = 'visible_shape_only',
+      eps: float = 1e-12,
+  ) -> torch.Tensor:
+    """Gather visible patches and optionally normalize per-view, per-channel in fp64.
 
-  def forward(self, x, return_representation=False, *, positions=None, return_metrics=False):
+    Gathers before computing statistics so hidden patches never leak into visible views.
+    Preserves bit-exact P0 behavior on single-channel `(B, 1, 512)` inputs with default args.
+    """
+    if x.ndim != 3:
+      raise ValueError(f'Expected 3D waveform [B, C, L], got shape {tuple(x.shape)}')
+    if norm_mode not in ('visible_shape_only', 'none'):
+      raise ValueError(f'norm_mode must be "visible_shape_only" or "none", got {norm_mode!r}')
     if positions is not None:
+      x = LeJEPA.gather_visible(x, positions, patch_size=patch_size)
+    if norm_mode == 'none':
+      return x.float()
+    x64 = x.double()
+    x64 = x64 - x64[..., :1]
+    var, mean = torch.var_mean(x64, dim=-1, correction=0, keepdim=True)
+    return ((x64 - mean) / var.sqrt().clamp_min(eps)).float()
+
+  def _project_fp32(self, h: torch.Tensor) -> torch.Tensor:
+    """Run projector in fp32 (autocast disabled) so MLP and Identity emit matched dtypes."""
+    h32 = h.float()
+    if self.proj is None:
+      return h32
+    with torch.amp.autocast(device_type=h32.device.type, enabled=False):
+      return self.proj(h32).float()
+
+  def _encode_view_group(
+      self,
+      x: torch.Tensor,
+      group_positions: torch.Tensor | None,
+      *,
+      norm_mode: str,
+      group_lead_mask: torch.Tensor | None = None,
+  ) -> torch.Tensor:
+    """Encode a view group (`None` = single full view; `[Vg, B, K]` = `Vg` masked views)."""
+    B, C, _ = x.shape
+    patch_size = self.config.patch_size
+    if group_positions is None:
+      views_in = self.normalize_visible(x, None, patch_size=patch_size, norm_mode=norm_mode)
+      if group_lead_mask is not None:
+        if group_lead_mask.shape != (1, B, C):
+          raise ValueError(f'Expected lead_mask (1, {B}, {C}), got {tuple(group_lead_mask.shape)}')
+        m = group_lead_mask[0].to(device=views_in.device, dtype=torch.bool)
+        if not m.any(dim=-1).all():
+          raise ValueError('lead_mask must keep at least one channel per sample')
+        views_in = views_in * m.unsqueeze(-1).to(views_in.dtype)
+      enc = self.encoder(views_in)
+      return enc[:, 1:].float().mean(dim=1).unsqueeze(0)  # [1, B, D]
+
+    if group_positions.ndim != 3 or group_positions.size(1) != B:
+      raise ValueError(
+        f'Expected positions [V, B, K] with B={B}, got shape {tuple(group_positions.shape)}')
+    V = group_positions.size(0)
+    flat_pos = group_positions.reshape(V * B, -1)
+    raw = x.unsqueeze(0).expand(V, B, C, -1).reshape(V * B, C, -1)
+    views_in = self.normalize_visible(raw, flat_pos, patch_size=patch_size, norm_mode=norm_mode)
+    if group_lead_mask is not None:
+      if group_lead_mask.shape != (V, B, C):
+        raise ValueError(f'Expected lead_mask ({V}, {B}, {C}), got {tuple(group_lead_mask.shape)}')
+      m = group_lead_mask.reshape(V * B, C).to(device=views_in.device, dtype=torch.bool)
+      if not m.any(dim=-1).all():
+        raise ValueError('lead_mask must keep at least one channel per view')
+      views_in = views_in * m.unsqueeze(-1).to(views_in.dtype)
+    enc = self.encoder(views_in, rope_positions=flat_pos)
+    return enc[:, 1:].float().mean(dim=1).view(V, B, -1)
+
+  def visible_views(
+      self,
+      x: torch.Tensor,
+      positions: torch.Tensor | None = None,
+      *,
+      global_positions: torch.Tensor | None = None,
+      norm_mode: str = 'visible_shape_only',
+      lead_mask: torch.Tensor | None = None,
+  ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Encode clean gathered views `[V_total, B, D]` with exact original RoPE indices.
+
+    Supports three contracts:
+      1. Legacy P0 single-channel shortcut: `x: [B, 1, 512]`, `patch_size == 8`,
+         `num_views_global == 1`, `positions: [2, B, K]`, `global_positions=None`
+         -> `[3, B, D]` (`[full, local0, local1]`, preserving legacy autocast parity).
+      2. Homogeneous multi-view (e.g., ECG `V = 4` contiguous crops): `x: [B, C, L]`,
+         `positions: [V, B, K]`, `global_positions=None` -> `[V, B, D]`.
+      3. Multi-scale global + local (e.g., `2G + 4L`): `global_positions: [Vg, B, Kg]` and
+         `positions: [Vl, B, Kl]` -> `[Vg + Vl, B, D]` with globals placed first.
+
+    Strict per-view hidden-patch isolation holds for `projector="identity"` and
+    `projector="ln_mlp"`; training-mode `bn_mlp` shares batch statistics across `[V*B, D]`.
+    """
+    if x.ndim != 3:
+      raise ValueError(f'Expected 3D waveform [B, C, L], got shape {tuple(x.shape)}')
+    B, C, L = x.shape
+    if C != self.config.num_channels:
+      raise ValueError(f'Expected {self.config.num_channels} channels, got {C}')
+    if L != self.config.channel_size:
+      raise ValueError(f'Expected channel_size={self.config.channel_size}, got {L}')
+
+    # Legacy P0 single-channel 512/8 shortcut: [full, local0, local1] -> [3, B, D]
+    is_legacy_p0 = (
+      global_positions is None
+      and lead_mask is None
+      and norm_mode == 'visible_shape_only'
+      and self.config.num_views_global == 1
+      and self.config.patch_size == 8
+      and C == 1
+      and L == 512
+      and positions is not None
+      and positions.ndim == 3
+      and positions.shape[:2] == (2, B)
+    )
+    if is_legacy_p0:
+      local = positions.flatten(0, 1)
+      raw = x.repeat(2, 1, 1)
+      part = self.encoder(self.normalize_visible(raw, local, patch_size=8), rope_positions=local)
+      full = self.encoder(self.normalize_visible(x, None, patch_size=8))
+      h = torch.cat([full[:, 1:].float().mean(1), part[:, 1:].float().mean(1)])
+      z = self.proj(h) if self.proj is not None else h
+      return h.view(3, B, -1), z.view(3, B, -1)
+
+    if positions is None and global_positions is None:
+      raise ValueError('Provide positions and/or global_positions for visible_views')
+
+    if global_positions is not None and positions is not None:
+      vg = global_positions.size(0)
+      vl = positions.size(0)
+      g_mask = lead_mask[:vg] if lead_mask is not None else None
+      l_mask = lead_mask[vg:vg + vl] if lead_mask is not None else None
+      if lead_mask is not None and lead_mask.size(0) != vg + vl:
+        raise ValueError(
+          f'lead_mask first dim must equal Vg + Vl = {vg + vl}, got {lead_mask.size(0)}')
+      h_global = self._encode_view_group(
+        x, global_positions, norm_mode=norm_mode, group_lead_mask=g_mask)
+      h_local = self._encode_view_group(
+        x, positions, norm_mode=norm_mode, group_lead_mask=l_mask)
+      h_all = torch.cat([h_global, h_local], dim=0)
+    elif global_positions is not None:
+      h_all = self._encode_view_group(
+        x, global_positions, norm_mode=norm_mode, group_lead_mask=lead_mask)
+    else:
+      h_all = self._encode_view_group(
+        x, positions, norm_mode=norm_mode, group_lead_mask=lead_mask)
+
+    V_total = h_all.size(0)
+    z_all = self._project_fp32(h_all.reshape(V_total * B, -1)).view(V_total, B, -1)
+    return h_all, z_all
+
+  def forward(
+      self,
+      x,
+      return_representation=False,
+      *,
+      positions=None,
+      global_positions=None,
+      norm_mode: str = 'visible_shape_only',
+      lead_mask: torch.Tensor | None = None,
+      return_metrics: bool = False,
+  ):
+    if positions is not None or global_positions is not None:
       if self.view_loss is None or not self.config.use_mean_pooling:
         raise ValueError("Clean views require mean pooling and an external objective")
-      h, views = self.visible_views(x, positions)
+      h, views = self.visible_views(
+        x,
+        positions,
+        global_positions=global_positions,
+        norm_mode=norm_mode,
+        lead_mask=lead_mask,
+      )
+      if global_positions is not None:
+        expected_ng = getattr(self.view_loss, 'n_global', None)
+        if expected_ng is not None and expected_ng not in (global_positions.size(0), views.size(0)):
+          raise ValueError(
+            f'Multiscale anchor mismatch: global_positions provides {global_positions.size(0)} '
+            f'global views (total {views.size(0)}), but view_loss.n_global={expected_ng}. '
+            'Set num_views_global or loss_kwargs["n_global"] to match.'
+          )
       value = self.view_loss(views, return_metrics=return_metrics)
       loss, metrics = value if return_metrics else (value, {})
       result = {"loss": loss, "metrics": metrics}
-      return (result, h[0]) if return_representation else result
+      if not return_representation:
+        return result
+      # Legacy P0 h[0] is already the full unmasked view; for generalized views encode full x.
+      is_legacy_p0 = (
+        global_positions is None
+        and lead_mask is None
+        and norm_mode == 'visible_shape_only'
+        and self.config.num_views_global == 1
+        and self.config.patch_size == 8
+        and x.shape[1:] == (1, 512)
+        and positions is not None
+        and positions.ndim == 3
+        and positions.shape[:2] == (2, len(x))
+      )
+      if is_legacy_p0:
+        return result, h[0]
+      with torch.no_grad():
+        full_in = self.normalize_visible(
+          x, None, patch_size=self.config.patch_size, norm_mode=norm_mode)
+        rep = self.encoder(full_in)[:, 1:].float().mean(dim=1)
+      return result, rep
+
+    if lead_mask is not None or return_metrics or norm_mode != 'visible_shape_only':
+      raise ValueError(
+        'lead_mask, return_metrics=True, and custom norm_mode require explicit '
+        'positions/global_positions in LeJEPA.forward().'
+      )
     V = self.config.num_views
     Vg = self.config.num_views_global
     device = x.device
